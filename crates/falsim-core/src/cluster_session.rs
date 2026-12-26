@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use falsim_init::Listing;
-use falsim_store::Store;
+use falsim_store::{LockFile, Store};
 use falsim_trace::cluster::{
     CLUSTER_MANIFEST, CLUSTER_NETWORK_LOG, CLUSTER_NODES_DIR, ClusterNodeResult, ClusterRunOutcome,
     ClusterSpecFile, ClusterVerdict,
@@ -3920,7 +3920,7 @@ fn cluster_id_lock_path(home: &Home, id: &str) -> PathBuf {
 /// `publish_staged_cluster_dir` replacements wait until in-flight readers
 /// (`replay`, `seek_node`, `export_pcap`) finish reading the generation they
 /// opened. Returns `Ok(None)` on read-only homes where no publisher can write.
-pub(crate) fn lock_cluster_read(home: &Home, id: &str) -> Result<Option<File>> {
+pub(crate) fn lock_cluster_read(home: &Home, id: &str) -> Result<Option<LockFile>> {
     let staging_root = cluster_staging_root(home);
     if let Err(e) = fs::create_dir_all(&staging_root) {
         if matches!(
@@ -3932,13 +3932,7 @@ pub(crate) fn lock_cluster_read(home: &Home, id: &str) -> Result<Option<File>> {
         return Err(e.into());
     }
     let lock_path = cluster_id_lock_path(home, id);
-    let file = match fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-    {
+    let file = match falsim_store::open_lock(&lock_path) {
         Ok(f) => f,
         Err(e)
             if matches!(
@@ -3958,16 +3952,11 @@ pub(crate) fn lock_cluster_read(home: &Home, id: &str) -> Result<Option<File>> {
     Ok(Some(file))
 }
 
-fn open_cluster_lock_file(home: &Home, id: &str) -> Result<(PathBuf, File)> {
+fn open_cluster_lock_file(home: &Home, id: &str) -> Result<(PathBuf, LockFile)> {
     let staging_root = cluster_staging_root(home);
     fs::create_dir_all(&staging_root)?;
     let lock_path = cluster_id_lock_path(home, id);
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
+    let file = falsim_store::open_lock(&lock_path)
         .with_context(|| format!("opening cluster lock {}", lock_path.display()))?;
     Ok((lock_path, file))
 }
@@ -3975,7 +3964,7 @@ fn open_cluster_lock_file(home: &Home, id: &str) -> Result<(PathBuf, File)> {
 /// Acquires a blocking exclusive cross-process lease for cluster `id`, used by
 /// `ClusterRun::record` and `publish_staged_cluster_dir` to coordinate with
 /// readers (`lock_cluster_read`) and deletion/pruning.
-pub(crate) fn lock_cluster_exclusive(home: &Home, id: &str) -> Result<File> {
+pub(crate) fn lock_cluster_exclusive(home: &Home, id: &str) -> Result<LockFile> {
     let (lock_path, file) = open_cluster_lock_file(home, id)?;
     file.lock()
         .with_context(|| format!("acquiring exclusive cluster lock {}", lock_path.display()))?;
@@ -3985,7 +3974,7 @@ pub(crate) fn lock_cluster_exclusive(home: &Home, id: &str) -> Result<File> {
 /// Attempts to acquire a non-blocking exclusive cross-process lease for
 /// cluster `id`. Returns `Ok(None)` when another process is currently
 /// recording, publishing, or reading (`lock_cluster_read`) that cluster.
-pub(crate) fn try_lock_cluster_exclusive(home: &Home, id: &str) -> Result<Option<File>> {
+pub(crate) fn try_lock_cluster_exclusive(home: &Home, id: &str) -> Result<Option<LockFile>> {
     let (lock_path, file) = open_cluster_lock_file(home, id)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),

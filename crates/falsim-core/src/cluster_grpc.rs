@@ -130,7 +130,7 @@ struct OwnedUnixSocket {
     #[cfg(unix)]
     ino: u64,
     #[cfg(unix)]
-    _lock: std::fs::File,
+    _lock: falsim_store::LockFile,
 }
 
 impl OwnedUnixSocket {
@@ -406,7 +406,7 @@ impl OwnedUnixSocket {
                 lock_path,
                 dev,
                 ino,
-                _lock: lock_file,
+                _lock: lock_file.into(),
             };
             Ok((listener, owned))
         }

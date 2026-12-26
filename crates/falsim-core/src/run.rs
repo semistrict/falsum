@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use falsim_init::Job;
+use falsim_store::LockFile;
 pub use falsim_store::Store;
 use falsim_trace::lines::Reached;
 use falsim_trace::schedule::Timer;
@@ -951,33 +952,21 @@ fn keeps_recording(previous: Option<&RunOutcome>) -> bool {
     previous.is_some_and(|p| p.stop.timeout().is_none())
 }
 
-/// A run's executing lock, held until this is dropped.
-#[derive(Debug)]
-pub(crate) struct ExecutingLock(fs::File);
-
-impl Drop for ExecutingLock {
-    /// A child spawned by another thread can hold a copy of the open
-    /// file until exec. Release the lock for all copies before closing
-    /// the guard's file.
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
 /// A status check in [`executing`] briefly holds a shared lock. Wait
 /// for the reader before reporting another execution of the same run.
 const LOCK_PATIENCE: Duration = Duration::from_millis(250);
 const LOCK_RETRY: Duration = Duration::from_millis(1);
 
-/// Takes `dir`'s executing lock. Refused if the lock stays busy.
-pub(crate) fn lock_executing(dir: &Path) -> Result<ExecutingLock> {
+/// Takes `dir`'s executing lock, held until the result is dropped. Refused
+/// if the lock stays busy.
+pub(crate) fn lock_executing(dir: &Path) -> Result<LockFile> {
     let path = dir.join(EXECUTING_LOCK);
     let file =
         falsim_store::open_lock(&path).with_context(|| format!("creating {}", path.display()))?;
     let start = Instant::now();
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(ExecutingLock(file)),
+            Ok(()) => return Ok(file),
             Err(fs::TryLockError::WouldBlock) if start.elapsed() < LOCK_PATIENCE => {
                 std::thread::sleep(LOCK_RETRY);
             }
@@ -3266,7 +3255,7 @@ pub(crate) mod tests {
         // file must take the lock on the first try after the guard drops.
         let dir = runs_dir("duplicate-lock");
         let held = lock_executing(&dir).unwrap();
-        let duplicate = held.0.try_clone().unwrap();
+        let duplicate = held.try_clone().unwrap();
         let next = falsim_store::open_lock(&dir.join(EXECUTING_LOCK)).unwrap();
 
         drop(held);

@@ -255,7 +255,7 @@ fn scan(home: &Home, dirs: &[String]) -> Vec<Entry> {
 }
 
 /// Holds the index's lock until the result is dropped.
-fn lock(home: &Home) -> Result<fs::File> {
+fn lock(home: &Home) -> Result<falsim_store::LockFile> {
     let path = home.root().join("cache").join(LOCK);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

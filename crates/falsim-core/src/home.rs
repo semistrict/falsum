@@ -1,10 +1,11 @@
 //! Where Falsim keeps runs, images and keyframes, and where it finds the
 //! guest it boots.
 
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use falsim_store::LockFile;
 
 /// The guest kernel and initramfs. The Nix package sets these to store
 /// paths, the release tarball's launcher to the files beside it, and in a
@@ -42,14 +43,14 @@ const RUNS_LOCK: &str = "runs.lock";
 /// written. Let go when dropped.
 #[derive(Debug)]
 pub struct InUse {
-    _lock: File,
+    _lock: LockFile,
 }
 
 /// A process's hold on the runs while it registers one: its directory,
 /// its executing lock and its manifest. Let go when dropped.
 #[derive(Debug)]
 pub struct Registering {
-    _lock: File,
+    _lock: LockFile,
 }
 
 /// The runs held by one process alone while it lists and removes them,
@@ -57,14 +58,14 @@ pub struct Registering {
 /// when dropped.
 #[derive(Debug)]
 pub struct Removing {
-    _lock: File,
+    _lock: LockFile,
 }
 
 /// The home held by one process alone, as `falsim gc` holds it while it
 /// removes what no run uses. Let go when dropped.
 #[derive(Debug)]
 pub struct Alone {
-    _lock: File,
+    _lock: LockFile,
 }
 
 #[derive(Clone, Debug)]
@@ -203,7 +204,7 @@ impl Home {
         self.root.join("cache").join("warm-roots")
     }
 
-    fn lock_file(&self) -> Result<File> {
+    fn lock_file(&self) -> Result<LockFile> {
         let path = self.root.join(LOCK);
         falsim_store::open_lock(&path).with_context(|| format!("creating {}", path.display()))
     }
@@ -226,7 +227,7 @@ impl Home {
         Ok(InUse { _lock: lock })
     }
 
-    fn runs_lock_file(&self) -> Result<File> {
+    fn runs_lock_file(&self) -> Result<LockFile> {
         let path = self.root.join(RUNS_LOCK);
         falsim_store::open_lock(&path).with_context(|| format!("creating {}", path.display()))
     }

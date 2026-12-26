@@ -18,6 +18,8 @@
 //! target's line holds, else the origin's.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(target_os = "linux")]
+use std::{io::Read, os::fd::AsRawFd};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -390,9 +392,10 @@ struct KeptPages {
 /// A forked child that holds the parent's memory as it was at the fork.
 /// The kernel shares the pages and copies a page only when one of the two
 /// processes writes it. Thus the child costs memory only for the pages
-/// that the parent writes after the fork. The child does nothing until
-/// the parent kills it, and the kernel kills it if the parent thread
-/// that forked it stops first.
+/// that the parent writes after the fork. The child closes every file it
+/// got from the parent, since a lock the parent holds on one would last as
+/// long as the child, and then does nothing until the parent kills it. The
+/// kernel kills it if the parent thread that forked it stops first.
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct Holder {
@@ -408,6 +411,8 @@ impl Holder {
     /// read the child's memory, for example with Yama's `ptrace_scope` at
     /// 2 or more.
     fn fork(ram: usize) -> Result<Holder> {
+        // Reads as ended once the child has closed its files.
+        let (mut closed, open) = std::io::pipe().context("a pipe to the holder")?;
         // SAFETY: getpid has no preconditions.
         let parent = unsafe { libc::getpid() };
         // SAFETY: the parent has other threads, thus the child calls only
@@ -424,12 +429,20 @@ impl Holder {
                 if libc::getppid() != parent {
                     libc::_exit(0);
                 }
+                // Linux before 5.9 has no close_range: there the files stay
+                // open, but for the pipe the parent waits on.
+                libc::syscall(libc::SYS_close_range, 0, libc::c_uint::MAX, 0);
+                libc::close(open.as_raw_fd());
                 loop {
                     libc::pause();
                 }
             }
         }
         let holder = Holder { pid, ram };
+        drop(open);
+        closed
+            .read_to_end(&mut Vec::new())
+            .context("waiting for the holder")?;
         holder.read(0, &mut [0u8; 1])?;
         Ok(holder)
     }
@@ -1902,6 +1915,25 @@ mod tests {
         holder.read(PAGE_SIZE, &mut page).unwrap();
         assert_eq!(page[0], BEFORE);
         assert_eq!(ram.as_slice()[0], AFTER);
+    }
+
+    /// A holder has none of its parent's files open. A lock on one of them,
+    /// such as a recording's, would otherwise outlive the parent's hold on
+    /// it by as long as the checkpoint lives.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_holder_keeps_no_file_open() {
+        if !reads_a_child() {
+            eprintln!("skipped: this host lets no process read its child's memory");
+            return;
+        }
+        let ram = Mapping::anonymous(PAGE_SIZE).unwrap();
+        let holder = Holder::fork(ram.host_addr() as usize).unwrap();
+        let open: Vec<_> = std::fs::read_dir(format!("/proc/{}/fd", holder.pid))
+            .unwrap()
+            .map(|entry| std::fs::read_link(entry.unwrap().path()))
+            .collect();
+        assert!(open.is_empty(), "the holder has open: {open:?}");
     }
 
     /// A line of checkpoints over the origin, each over the one before:

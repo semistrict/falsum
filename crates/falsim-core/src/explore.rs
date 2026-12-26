@@ -32,6 +32,7 @@ use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use falsim_store::LockFile;
 use falsim_trace::cluster::{ClusterSpecFile, ClusterVerdict};
 use falsim_trace::verdict::Verdict;
 use falsim_vmm::cluster::{
@@ -5749,13 +5750,8 @@ impl ExplorePool {
         {
             ensure_private_dir(&cache_parent)?;
             let lock_path = cache_parent.join(format!("{cache_key}.lock"));
-            let open_lock = || -> Result<std::fs::File> {
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .read(true)
-                    .write(true)
-                    .open(&lock_path)
+            let open_lock = || -> Result<LockFile> {
+                falsim_store::open_lock(&lock_path)
                     .with_context(|| format!("opening warm-root lock {}", lock_path.display()))
             };
             let entry_dir = cache_parent.join(&cache_key);

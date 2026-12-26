@@ -995,7 +995,7 @@ pub struct Store {
     writing: Vec<Writing>,
     /// Held shared for as long as the store is open, so an opener that
     /// gets it exclusively knows no one else has the store open.
-    _lock: File,
+    _lock: LockFile,
 }
 
 /// The store's directory: its index holds every page it has, too many to
@@ -1680,7 +1680,7 @@ impl PackUse {
 #[derive(Debug)]
 pub struct Collector {
     dir: PathBuf,
-    _lock: File,
+    _lock: LockFile,
 }
 
 impl Collector {
@@ -1925,13 +1925,45 @@ impl Collector {
     }
 }
 
+/// A file opened to lock it. Dropping it gives up the lock for every copy
+/// of the open file: a child that another thread spawns has one until it
+/// starts its program, and closing this one alone would leave the lock held.
+#[derive(Debug)]
+pub struct LockFile(File);
+
+impl From<File> for LockFile {
+    fn from(file: File) -> LockFile {
+        LockFile(file)
+    }
+}
+
+impl std::ops::Deref for LockFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Opens the lock file at `path`, creating it if there is none, for
 /// reading and writing. Linux's NFS client emulates flock(2) with POSIX
 /// byte-range locks, which take a shared lock only on a file open for
 /// reading and an exclusive one only on a file open for writing: a lock
 /// file opened write-only, as `File::create` opens it, refuses a shared
 /// lock there with EBADF.
-pub fn open_lock(path: &Path) -> std::io::Result<File> {
+pub fn open_lock(path: &Path) -> std::io::Result<LockFile> {
+    open_inherited_lock(path).map(LockFile)
+}
+
+/// Like [`open_lock`], for a lock a child is to go on holding: it lasts
+/// until every process that has a copy of the open file has closed it.
+pub fn open_inherited_lock(path: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .read(true)
         .write(true)
@@ -1961,6 +1993,32 @@ mod tests {
     use super::*;
 
     const PAGE: usize = 4096;
+
+    /// A copy of the open file, such as a child spawned by another thread
+    /// has until it starts its program, does not keep the lock once its
+    /// holder lets go, unless the copy is there to keep it.
+    #[test]
+    fn a_lock_let_go_is_free_whoever_has_a_copy_of_its_file() {
+        let path = std::env::temp_dir().join(format!("falsim-lock-{}", std::process::id()));
+
+        let lock = open_lock(&path).unwrap();
+        lock.try_lock().unwrap();
+        let copy = lock.try_clone().unwrap();
+        assert!(open_lock(&path).unwrap().try_lock().is_err());
+        drop(lock);
+        open_lock(&path).unwrap().try_lock().unwrap();
+        drop(copy);
+
+        let lock = open_inherited_lock(&path).unwrap();
+        lock.try_lock().unwrap();
+        let inherited = lock.try_clone().unwrap();
+        drop(lock);
+        assert!(open_lock(&path).unwrap().try_lock().is_err());
+        drop(inherited);
+        open_lock(&path).unwrap().try_lock().unwrap();
+
+        fs::remove_file(&path).unwrap();
+    }
 
     /// Every directory a sorted copy was written in, once per copy, by any
     /// test of this process.
