@@ -4131,6 +4131,7 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> falsim_trace::cluste
             disk_mount: None,
             nested_kvm: false,
             x86_nested_kvm: false,
+            x86_nested_phys_bits: None,
             coverage: true,
             virtio_devices: true,
             virtio_devices_v2: true,

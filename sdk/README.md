@@ -230,6 +230,27 @@ crash-consistent persistent ext4 disks, relative UTF-8 file bind mounts map to
 node `files`, and `x-falsim` / `falsim.*` labels configure roles, disk sizes,
 faults, and nemesis settings.
 
+## Inside a VM on a node
+
+A VM that runs on a cluster node with `nested_kvm`, in Firecracker, QEMU or
+any other VMM, can use every library here too: its probes and BUGGIFY sites
+are the node's, and so are its assertions and test marks. Its kernel needs the
+module in [`guest/l2`](../guest/l2), built for that kernel and loaded before
+the first call:
+
+```sh
+make -C /path/to/the/vm/kernel/build M=$PWD/guest/l2 modules
+```
+
+A kernel built with `CONFIG_TRIM_UNUSED_KSYMS` loads no such module. Build the
+driver into it instead: copy `guest/l2` and `guest/linux/falsim_l2.h` to
+`drivers/falsim/l2` and `drivers/falsim/linux` in its source, and add
+`obj-y += falsim/l2/` to `drivers/Makefile`.
+
+It makes `/dev/falsim`, `/dev/falsim-stdout`, `/dev/falsim-stderr` and
+`/dev/falsim-cov` in the VM. The VMM needs no option for it, and on any other
+host the module does not load. This works on x86_64 only so far.
+
 ## The region's layout
 
 A library for another language maps the first 64 KiB of `/dev/falsim-cov`

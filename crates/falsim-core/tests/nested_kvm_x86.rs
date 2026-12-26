@@ -10,6 +10,8 @@
 //!   - Full `replay(CompareMachine::Every)` across L0 keyframes (including
 //!     `kvm_nested_state`, MSRs, registers, and guest RAM)
 //!   - Multi-run bit-for-bit determinism (`trace_hash` and L2 `RDTSC` outputs)
+//!   - L2 vCPUs that spin with PAUSE, for each other or for an L1 thread
+//!   - Probes, marks and output of an L2 guest, by the Falsim hypercalls
 //!   - Optional full Linux L2 boot (Nested Falsim) when `FALSIM_LINUX_BIN` is set
 //!
 //! Tests require Linux x86_64 with `/dev/kvm`, nested virtualization enabled
@@ -31,6 +33,7 @@ use falsim_core::cluster_session::{ClusterSession, LogStream};
 use falsim_core::run::{CompareMachine, Keyframes};
 use falsim_core::{Guest, Home};
 use falsim_trace::cluster::{ClusterSpecFile, NetworkSpecFile, NodeSpecFile};
+use falsim_vmm::cpu::{self, Nested};
 use falsim_vmm::{ClockSource, CpuModel};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -73,7 +76,7 @@ fn require_x86_nested_kvm_and_guest() -> Option<(Guest, CpuModel)> {
     let Ok(guest) = Guest::from_env() else {
         return skip("FALSIM_KERNEL and FALSIM_INITRD do not name a guest");
     };
-    let host_cpuid = match falsim_vmm::cpu::cpuid(&kvm, CpuModel::Host, true) {
+    let host_cpuid = match cpu::cpuid(&kvm, CpuModel::Host, Nested::NEW) {
         Ok(cpuid) => cpuid,
         Err(err) => {
             return skip(&format!("the host does not support x86_64 nested KVM: {err}"));
@@ -84,17 +87,17 @@ fn require_x86_nested_kvm_and_guest() -> Option<(Guest, CpuModel)> {
         .iter()
         .find(|e| e.function == 0 && e.index == 0)
         .is_some_and(|e| e.ebx == u32::from_le_bytes(*b"Auth"));
-    let cpu = match falsim_vmm::cpu::default_model(&kvm) {
+    let cpu = match cpu::default_model(&kvm) {
         Ok(default_cpu) if is_amd => {
             // On AMD hosts that support the default fixed model, v3/v3-compat
             // nested_kvm MUST work without falling back to --cpu host.
-            falsim_vmm::cpu::check_with_nested(&kvm, default_cpu, true)
+            cpu::check_nested(&kvm, default_cpu)
                 .expect("default fixed CPU model must support nested_kvm on AMD KVM");
-            falsim_vmm::cpu::cpuid(&kvm, default_cpu, true)
+            cpu::cpuid(&kvm, default_cpu, Nested::NEW)
                 .expect("default fixed CPUID must build with nested_kvm on AMD KVM");
             default_cpu
         }
-        Ok(default_cpu) if falsim_vmm::cpu::cpuid(&kvm, default_cpu, true).is_ok() => default_cpu,
+        Ok(default_cpu) if cpu::cpuid(&kvm, default_cpu, Nested::NEW).is_ok() => default_cpu,
         _ => CpuModel::Host,
     };
     Some((guest, cpu))
@@ -104,22 +107,26 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn compile_l2_probe(root: &Path) {
+/// Compiles `tests/guest/<name>.c` into the node's root, as `/<name>`.
+fn compile_l2_program(root: &Path, name: &str) {
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let src = repo_root().join("crates/falsim-core/tests/guest/l2_x86_probe.c");
-    let out = root.join("l2_x86_probe");
     let status = Command::new(&cc)
-        .args(["-O2", "-static", "-Wall", "-Wextra", "-o"])
-        .arg(&out)
-        .arg(&src)
+        .args(["-O2", "-static", "-pthread", "-Wall", "-Wextra"])
+        .arg("-I")
+        .arg(repo_root().join("sdk/c"))
+        .arg("-I")
+        .arg(repo_root().join("guest/linux"))
+        .arg("-o")
+        .arg(root.join(name))
+        .arg(repo_root().join(format!("crates/falsim-core/tests/guest/{name}.c")))
         .status()
         .unwrap_or_else(|e| panic!("running {cc}: {e}"));
-    assert!(status.success(), "{cc} failed compiling l2_x86_probe.c");
+    assert!(status.success(), "{cc} failed compiling {name}.c");
 }
 
-fn nested_probe_spec(root: &Path) -> ClusterSpecFile {
+fn l2_program_spec(root: &Path, program: &str) -> ClusterSpecFile {
     ClusterSpecFile {
-        name: "nested-kvm-x86-probe".into(),
+        name: format!("nested-kvm-x86-{program}"),
         mem_mib: Some(256),
         cores: Some(1),
         stop_when: Some("driver".into()),
@@ -142,7 +149,7 @@ fn nested_probe_spec(root: &Path) -> ClusterSpecFile {
                 packages: Vec::new(),
                 entrypoint: None,
                 cwd: None,
-                command: vec!["/l2_x86_probe".into()],
+                command: vec![format!("/{program}")],
                 env: Vec::new(),
                 uid: None,
                 gid: None,
@@ -235,15 +242,22 @@ fn assert_replays_identically(run: &ClusterRun, home: &Home, what: &str) {
     );
 }
 
-#[test]
-fn nested_kvm_x86_l2_probe_determinism_snapshot_and_replay() {
+/// Runs an L2 test program through every way a run can be cut and repeated:
+/// a live snapshot `mid_l2_ns` in, restored in place and from disk, a replay,
+/// and a second run from scratch. All must print the same lines, which
+/// `check` reads, with the session as the program leaves it.
+fn assert_l2_program_is_deterministic(
+    program: &str,
+    mid_l2_ns: u64,
+    check: impl Fn(&ClusterSession, &[String]),
+) {
     let Some((guest, cpu)) = require_x86_nested_kvm_and_guest() else {
         return;
     };
 
-    let root_dir = TempDir::new("probe-root");
-    compile_l2_probe(&root_dir.0);
-    let spec = nested_probe_spec(&root_dir.0);
+    let root_dir = TempDir::new(program);
+    compile_l2_program(&root_dir.0, program);
+    let spec = l2_program_spec(&root_dir.0, program);
 
     let opts = ClusterRunOptions {
         seed: 42,
@@ -281,8 +295,8 @@ fn nested_kvm_x86_l2_probe_determinism_snapshot_and_replay() {
     // in-place rewind assertions live in
     // falsim_vmm::machine_tests::nested_svm_live_guest_mode_in_place_restore_and_rewind.
     let _ = session
-        .advance(Some(20_000_000), None, Some(Duration::from_secs(30)))
-        .expect("advance 20ms");
+        .advance(Some(mid_l2_ns), None, Some(Duration::from_secs(30)))
+        .expect("advance into L2");
     let (snap_label, _, _) = session
         .snapshot(Some("mid-l2".into()))
         .expect("in-memory snapshot");
@@ -306,7 +320,7 @@ fn nested_kvm_x86_l2_probe_determinism_snapshot_and_replay() {
         out1.join("\n"),
         con1.join("\n")
     );
-    assert_probe_lines(&out1);
+    check(&session, &out1);
 
     // Restore in-memory mid-L2 snapshot and verify identical L2 RDTSC, RDMSR & output.
     session.restore(&snap_label).expect("restore in-memory snapshot");
@@ -363,6 +377,48 @@ fn nested_kvm_x86_l2_probe_determinism_snapshot_and_replay() {
         "independent x86_64 nested_kvm runs had different trace hashes"
     );
     assert_replays_identically(&run2, &home2, "a run that was never restored");
+}
+
+#[test]
+fn nested_kvm_x86_l2_probe_determinism_snapshot_and_replay() {
+    assert_l2_program_is_deterministic("l2_x86_probe", 20_000_000, |_, lines| {
+        assert_probe_lines(lines);
+    });
+}
+
+/// An inner guest that spins, for a thread of the node or for another of its
+/// own vCPUs, leaves the node its time: the clock moves, and what the guest
+/// waits for gets to run.
+#[test]
+fn nested_kvm_x86_l2_spins_let_the_node_run() {
+    assert_l2_program_is_deterministic("l2_x86_spin", 10_000_000, |_, lines| {
+        assert!(
+            lines.iter().any(|l| l == "L2_X86_SPIN_OK"),
+            "missing L2_X86_SPIN_OK:\n{}",
+            lines.join("\n")
+        );
+    });
+}
+
+/// An inner guest reaches the node's SDK by itself: its probe hits count in
+/// the node's coverage, and its marks and output are the node's.
+#[test]
+fn nested_kvm_x86_l2_uses_the_nodes_sdk() {
+    assert_l2_program_is_deterministic("l2_x86_sdk", 2_000_000, |session, lines| {
+        let all = lines.join("\n");
+        assert!(lines.iter().any(|l| l == "L2_SAYS_HELLO"), "missing L2_SAYS_HELLO:\n{all}");
+        assert!(
+            lines.iter().any(|l| l.starts_with("L2_X86_SDK_OK ")),
+            "missing L2_X86_SDK_OK:\n{all}"
+        );
+        let probes = session.probes().expect("probes");
+        assert_eq!(probes.get("l2_sdk_probe"), Some(&1001), "{probes:?}");
+        let (marks, _) = session.logs("l1", LogStream::Mark, 0).expect("marks");
+        assert!(
+            marks.iter().any(|m| m == "falsim-sdk 1 sometimes hit l2_sdk_mark"),
+            "the inner guest's mark is missing: {marks:?}"
+        );
+    });
 }
 
 fn install_busybox_from_initrd(initrd: &Path, root_dir: &Path) {

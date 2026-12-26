@@ -2428,6 +2428,7 @@ pub fn prepare_cluster(
             job,
         };
         let skew_ns = n.clock_skew_ms.saturating_mul(1_000_000);
+        let x86_nested_kvm = cfg!(target_arch = "x86_64") && n.nested_kvm;
         node_manifests.push(ClusterNodeManifest {
             name: n.name.clone(),
             ip: resolved_ips[idx].clone(),
@@ -2446,7 +2447,9 @@ pub fn prepare_cluster(
             disk_image_hash,
             disk_mount: n.disk_mount.clone(),
             nested_kvm: n.nested_kvm,
-            x86_nested_kvm: cfg!(target_arch = "x86_64") && n.nested_kvm,
+            x86_nested_kvm,
+            x86_nested_phys_bits: (x86_nested_kvm && opts.cpu != CpuModel::Host)
+                .then_some(falsim_vmm::X86_NESTED_PHYS_BITS),
             // Every new cluster node has a coverage region: its probes,
             // BUGGIFY sites and sanitizer counters are what exploration reads.
             coverage: true,
@@ -2473,7 +2476,7 @@ pub fn prepare_cluster(
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if node_manifests.iter().any(|n| n.x86_nested_kvm) {
         let kvm = falsim_vmm::kvm::open()?;
-        falsim_vmm::cpu::check_with_nested(&kvm, opts.cpu, true)?;
+        falsim_vmm::cpu::check_nested(&kvm, opts.cpu)?;
     }
 
     let network_json = serde_json::to_value(&net_config)?;
@@ -2581,6 +2584,10 @@ pub(crate) fn compute_cluster_id(
         if n.x86_nested_kvm {
             hasher.update(b"x86_nested_kvm=1");
         }
+        if let Some(bits) = n.x86_nested_phys_bits {
+            hasher.update(b"x86_nested_phys_bits=");
+            hasher.update(&[bits]);
+        }
         if n.virtio_devices {
             hasher.update(b"virtio_devices=1");
         }
@@ -2664,6 +2671,7 @@ fn node_machine_config(
             );
         }
         cfg.nested_kvm = n.nested_kvm && n.x86_nested_kvm;
+        cfg.x86_nested_phys_bits = n.x86_nested_phys_bits;
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -8001,6 +8009,28 @@ mod keyframe_file_tests {
         let x86_cfg =
             node_machine_config(&home, &x86_nested_nodes[0], None).expect("x86 nested config");
         assert!(x86_cfg.nested_kvm);
+        assert_eq!(x86_cfg.x86_nested_phys_bits, None, "a recording keeps its CPU's address width");
+
+        let mut wide_nodes = x86_nested_nodes.clone();
+        wide_nodes[0].x86_nested_phys_bits = Some(falsim_vmm::X86_NESTED_PHYS_BITS);
+        let id_wide = compute_cluster_id(
+            &wide_nodes,
+            &prepared.manifest.network_json,
+            prepared.cluster_config.stop_when,
+            prepared.manifest.max_virtual_ns,
+            prepared.manifest.slice_ns,
+        );
+        assert_ne!(
+            id_x86_nested, id_wide,
+            "a nested node with another address width must have a distinct ID"
+        );
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            node_machine_config(&home, &wide_nodes[0], None)
+                .expect("wide nested config")
+                .x86_nested_phys_bits,
+            Some(falsim_vmm::X86_NESTED_PHYS_BITS)
+        );
         assert_eq!(id_fast_exits, prepared.id);
         let _ = fs::remove_dir_all(&dir);
     }

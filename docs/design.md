@@ -1859,6 +1859,13 @@ reads it in place, between steps, without asking the guest.
   how many counters it could not, as it does for a module the counter space
   has no room for.
 
+An inner VM of a node with nested KVM counts in the node's region too. The
+node's KVM maps it into the VM at the top of its physical address space when
+the VM's kernel asks by a hypercall, whatever the VMM, and a second hypercall
+writes to the node's `/dev/falsim` (`guest/linux/falsim_l2.h`). The module in
+`guest/l2` makes them the same devices inside the VM, for any kernel it is
+built for, so the SDKs work there as they are.
+
 A crash takes a node's RAM and its region with it, so the cluster keeps the
 coverage the node's earlier boots counted, adds it to the next boot's, and
 checkpoints and keyframes carry it.
@@ -2058,7 +2065,9 @@ trace.
   (M3+ EL2). On x86_64, fixed `v3`/`v3-compat` models pin AMD SVM leaf
   `0x8000000a` (`rev=1`, 8 ASIDs, `NPT|NRIPS|VMCBCLEAN|FLUSHBYASID`), while
   Intel VMX currently requires `--cpu host` because VMX capability MSRs are not
-  yet pinned across Intel generations.
+  yet pinned across Intel generations. A nested node on a fixed model sees 43
+  physical address bits, not 39, since Firecracker maps device memory from
+  512 GiB on; one recorded before that keeps its 39.
   On AMD, `KVM_GET_SREGS` reports segment attributes that KVM works out, not
   the ones the CPU holds, so a restore of the node changes them in the CPU, and
   `VMSAVE` copies them to guest memory. A node stopped in its L2 guest has them
@@ -2068,6 +2077,16 @@ trace.
   from before that patch, and restored while it was recorded, still replays with
   a page of guest RAM different under `--machine every`. An L1 VMCS on Intel is
   written by the host's KVM; no test has compared one after a restore.
+- **An inner VM that never exits stops the node.** An exit of an inner VM goes
+  to the node's KVM, not to Falsim's monitor, so by itself it is no step and
+  moves no virtual time. On x86_64 the node's KVM makes each one a step: an
+  inter-processor interrupt, a timer armed, a halt, a device access or the
+  first touch of a page takes 5 µs, and a schedule can put another vCPU or
+  thread of the node in its place. It also stops an inner VM at each `PAUSE`
+  and yields the node's CPU, so an inner VM can have several vCPUs: Linux
+  pauses in every loop that waits for another CPU. A VMM cannot turn those
+  exits off, nor the ones at `HLT`. An inner loop with no exit in it, such as
+  `jmp .`, still stops the node for good.
 
 ### Counter time
 

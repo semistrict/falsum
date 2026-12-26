@@ -90,7 +90,9 @@ let
     # of core takes the same page faults
     ../guest/linux/falsim-tlb.patch
     # Deterministic L1 x86_64 KVM (RDTSC/RDTSCP trapping on SVM and VMX,
-    # virtual 1 GHz TSC, hrtimer-only LAPIC timers, zero halt polling)
+    # virtual 1 GHz TSC, hrtimer-only LAPIC timers, zero halt polling, and an
+    # exit and a yield at every PAUSE of an L2 guest), and the hypercalls an L2
+    # guest reaches the node's coverage region and SDK devices by
     ../guest/linux/falsim-x86-nested-kvm.patch
     # The segment attributes an L1 KVM's VMCBs hold, as a restore of the VM
     # sets them, so a run that was restored writes the same bytes as its
@@ -135,6 +137,7 @@ kernelPkgs.stdenv.mkDerivation {
 
   # The kernel's own Makefiles hardcode /bin/pwd and friends.
   postPatch = ''
+    cp ${guestLinuxSrc}/guest/linux/falsim_l2.h include/linux/falsim_l2.h
     ${if isAarch64 then ''
       cp ${guestLinuxSrc}/guest/linux/arm64/hypervisor.h arch/arm64/include/asm/falsim.h
       cp ${guestLinuxSrc}/guest/linux/falsim_common.h arch/arm64/kernel/falsim_common.h

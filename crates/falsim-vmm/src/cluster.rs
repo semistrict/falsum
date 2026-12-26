@@ -10471,6 +10471,7 @@ mod tests {
                 disk_dir: None,
                 disk_attached: false,
                 nested_kvm: false,
+                x86_nested_phys_bits: None,
                 coverage: true,
                 virtio_devices: true,
                 virtio_devices_v2: true,

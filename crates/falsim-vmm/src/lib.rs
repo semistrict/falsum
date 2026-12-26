@@ -438,7 +438,7 @@ pub fn host_cpu_fingerprint() -> Result<[u8; 32]> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         if let Ok(kvm) = kvm::open()
-            && let Ok(cpuid) = cpu::cpuid(&kvm, CpuModel::Host, false)
+            && let Ok(cpuid) = cpu::cpuid(&kvm, CpuModel::Host, cpu::Nested::No)
             && !cpuid.as_slice().is_empty()
         {
             let hash_cpuid = |hasher: &mut blake3::Hasher, table: &kvm_bindings::CpuId| {
@@ -454,7 +454,7 @@ pub fn host_cpu_fingerprint() -> Result<[u8; 32]> {
             };
             h.update(b"kvm-cpuid");
             hash_cpuid(&mut h, &cpuid);
-            if let Ok(nested) = cpu::cpuid(&kvm, CpuModel::Host, true) {
+            if let Ok(nested) = cpu::cpuid(&kvm, CpuModel::Host, cpu::Nested::NEW) {
                 h.update(b"kvm-cpuid-nested");
                 hash_cpuid(&mut h, &nested);
             }
@@ -748,6 +748,12 @@ pub(crate) fn top_of_ram(
     })
 }
 
+/// The physical address bits a fixed x86 CPU model shows a new `nested_kvm`
+/// guest. An inner VM's memory map has to fit in them, and a VMM puts device
+/// memory past its RAM: Firecracker from 512 GiB, which takes 40. Every AMD
+/// CPU with x86-64-v3 has 43, also with memory encryption on.
+pub const X86_NESTED_PHYS_BITS: u8 = 43;
+
 /// Everything that determines a run. Two machines built from equal configs
 /// run identically.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -806,6 +812,11 @@ pub struct Config {
     /// ARM64 KVM, or VMX/SVM on x86_64 KVM) so the guest can expose `/dev/kvm`.
     #[serde(default)]
     pub nested_kvm: bool,
+    /// The physical address bits a fixed x86 CPU model shows a `nested_kvm`
+    /// guest: [`X86_NESTED_PHYS_BITS`] in a new run. `None` in one recorded
+    /// when it showed them as few as any other guest.
+    #[serde(default)]
+    pub x86_nested_phys_bits: Option<u8>,
     /// Reserve the coverage region (`/dev/falsim-cov`, see [`coverage`]) at
     /// the top of RAM. Left out of a config made before it existed, so such
     /// a run keeps the memory map it was recorded with.
@@ -828,6 +839,20 @@ pub struct Config {
     /// page layout and exit sequence on replay.
     #[serde(default)]
     pub fast_cluster_exits: bool,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Config {
+    /// The virtualization the guest's CPU shows.
+    fn nested(&self) -> cpu::Nested {
+        if self.nested_kvm {
+            cpu::Nested::Yes {
+                phys_bits: self.x86_nested_phys_bits,
+            }
+        } else {
+            cpu::Nested::No
+        }
+    }
 }
 
 /// Whether KVM logs the pages the guest writes, which keyframes and
@@ -1494,7 +1519,7 @@ impl Machine {
             }
         }
         let mut vcpu = vm.create_vcpu(0).context("creating the vCPU")?;
-        let cpuid = cpu::cpuid(&kvm, config.cpu, config.nested_kvm)?;
+        let cpuid = cpu::cpuid(&kvm, config.cpu, config.nested())?;
         vcpu.set_cpuid2(&cpuid)?;
         cpu::setup_capability_msrs(&kvm, &vcpu, cpuid.as_slice())?;
         let blank_nested_state = if config.nested_kvm {
@@ -4537,6 +4562,7 @@ mod machine_tests {
             disk_dir: None,
             disk_attached: false,
             nested_kvm: false,
+            x86_nested_phys_bits: None,
             coverage: false,
             virtio_devices: false,
             virtio_devices_v2: false,
@@ -4702,7 +4728,7 @@ mod machine_tests {
         let Ok(kvm) = kvm::open() else {
             return Ok(skip_nested("/dev/kvm does not open"));
         };
-        if cpu::cpuid(&kvm, CpuModel::Host, true).is_err() {
+        if cpu::cpuid(&kvm, CpuModel::Host, cpu::Nested::NEW).is_err() {
             return Ok(skip_nested("the host does not support x86_64 nested KVM"));
         }
 

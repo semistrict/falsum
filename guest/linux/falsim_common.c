@@ -21,6 +21,7 @@
 #include <linux/delay.h>
 #include <linux/elf.h>
 #include <linux/err.h>
+#include <linux/falsim_l2.h>
 #include <linux/fcntl.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -34,6 +35,7 @@
 #include <linux/mutex.h>
 #include <linux/namei.h>
 #include <linux/net.h>
+#include <linux/pid_namespace.h>
 #include <linux/poll.h>
 #include <linux/random.h>
 #include <linux/reboot.h>
@@ -2802,6 +2804,43 @@ static const struct file_operations falsim_sysgenid_fops = {
 	.mmap		= falsim_sysgenid_mmap,
 	.llseek		= noop_llseek,
 };
+
+/*
+ * What the KVM of a node with nested_kvm does for its guests' SDK calls
+ * (linux/falsim_l2.h). The process is the VMM's, and the thread the vCPU's.
+ */
+int falsim_l2_write(unsigned long stream, const void *buf, size_t len)
+{
+	bool output = stream == FALSIM_L2_STDOUT || stream == FALSIM_L2_STDERR;
+
+	if (!output && stream != FALSIM_L2_MARK)
+		return -EINVAL;
+	if (len == 0) {
+		if (!output)
+			falsim_yield();
+		return 0;
+	}
+	falsim_emit(output ? FALSIM_EV_OUTPUT : FALSIM_EV_MARK, 0,
+		    current->tgid, current->pid, stream, buf, len, NULL, 0);
+	return 0;
+}
+
+/*
+ * Opens the coverage region as init sees it: a VMM may run in a root of its
+ * own that has no /dev/falsim-cov, or as a user who may not open it.
+ */
+struct file *falsim_l2_coverage_file(void)
+{
+	struct file *file;
+	struct path root;
+
+	get_fs_root(init_pid_ns.child_reaper->fs, &root);
+	scoped_with_kernel_creds()
+		file = file_open_root(&root, "dev/falsim-cov",
+				      O_RDWR | O_LARGEFILE, 0);
+	path_put(&root);
+	return file;
+}
 
 static const struct file_operations falsim_stdout_fops = {
 	.owner	= THIS_MODULE,

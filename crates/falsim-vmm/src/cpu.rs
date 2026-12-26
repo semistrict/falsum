@@ -262,6 +262,9 @@ const LEAF1_ECX_VMX: u32 = 1 << 5;
 /// CPUID leaf 0x80000001 ECX bit 2: AMD SVM.
 const EXT1_ECX_SVM: u32 = 1 << 2;
 
+/// The leaf with the physical and virtual address widths.
+const ADDRESS_LEAF: u32 = 0x8000_0008;
+
 /// AMD SVM revision and feature identification leaf.
 const SVM_LEAF: u32 = 0x8000_000a;
 
@@ -288,15 +291,38 @@ const _: () = {
     assert!(v3::SVM_ASIDS <= SVM_MAX_ASIDS);
 };
 
+/// Whether the guest's CPU shows VMX or SVM, for KVM inside the guest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nested {
+    No,
+    /// `phys_bits` is how many physical address bits a fixed model shows, or
+    /// `None` in a run recorded when a nested node saw as few as any other.
+    /// The host model shows the host's.
+    Yes {
+        phys_bits: Option<u8>,
+    },
+}
+
+impl Nested {
+    /// What a new run with `nested_kvm` gets.
+    pub const NEW: Nested = Nested::Yes {
+        phys_bits: Some(crate::X86_NESTED_PHYS_BITS),
+    };
+
+    fn is_yes(self) -> bool {
+        self != Nested::No
+    }
+}
+
 /// The host's CPUID shaped for a deterministic guest of the given model.
 /// A new run's model is checked with [`check`] before its machine is
 /// built, so a refusal here is of a recorded run's model, and says where
 /// the run replays rather than which --cpu to run with.
-pub fn cpuid(kvm: &Kvm, model: CpuModel, nested_kvm: bool) -> Result<CpuId> {
-    let host = host_cpuid_with_nested(kvm, nested_kvm)?;
+pub fn cpuid(kvm: &Kvm, model: CpuModel, nested: Nested) -> Result<CpuId> {
+    let host = host_cpuid_with_nested(kvm, nested.is_yes())?;
     let entries = match model {
         CpuModel::Host => host,
-        CpuModel::V3 | CpuModel::V3Compat => baseline(&host, model, nested_kvm)?,
+        CpuModel::V3 | CpuModel::V3Compat => baseline(&host, model, nested)?,
     };
     CpuId::from_entries(&entries).context("building CPUID")
 }
@@ -345,16 +371,16 @@ pub fn default_model(kvm: &Kvm) -> Result<CpuModel> {
 /// Fails, naming the missing bits and the models that would run, when this
 /// host cannot show a new run `model`.
 pub fn check(kvm: &Kvm, model: CpuModel) -> Result<()> {
-    supports(&host_cpuid(kvm)?, model, RunKind::New, false)
+    supports(&host_cpuid(kvm)?, model, RunKind::New, Nested::No)
 }
 
 /// Fails when this host cannot show a new run `model` with `nested_kvm`.
-pub fn check_with_nested(kvm: &Kvm, model: CpuModel, nested_kvm: bool) -> Result<()> {
+pub fn check_nested(kvm: &Kvm, model: CpuModel) -> Result<()> {
     supports(
-        &host_cpuid_with_nested(kvm, nested_kvm)?,
+        &host_cpuid_with_nested(kvm, true)?,
         model,
         RunKind::New,
-        nested_kvm,
+        Nested::NEW,
     )
 }
 
@@ -412,8 +438,9 @@ mod v3 {
     pub(super) const MAX_BASIC: u32 = 0xd;
     pub(super) const MAX_EXTENDED: u32 = 0x8000_0008;
 
-    /// 39 physical and 48 virtual address bits, which every v3 CPU covers.
-    pub(super) const ADDRESS_BITS: u32 = (48 << 8) | 39;
+    /// 48 virtual and 39 physical address bits, which every v3 CPU covers.
+    pub(super) const VIRT_BITS: u32 = 48;
+    pub(super) const PHYS_BITS: u8 = 39;
 
     /// Family, model and stepping, per vendor: Zen 2 and Haswell, the
     /// first v3 cores of each.
@@ -635,7 +662,7 @@ fn supports(
     host: &[kvm_cpuid_entry2],
     model: CpuModel,
     run: RunKind,
-    nested_kvm: bool,
+    nested: Nested,
 ) -> Result<()> {
     let Some(fixed) = Fixed::of(model) else {
         return Ok(());
@@ -681,9 +708,9 @@ fn supports(
         );
     }
 
-    if !nested_kvm {
+    let Nested::Yes { phys_bits } = nested else {
         return Ok(());
-    }
+    };
 
     let find = |f: u32, i: u32| {
         host.iter()
@@ -712,9 +739,8 @@ fn supports(
              (enable kvm_amd.nested=1)"
         );
     }
-    let leaf = find(SVM_LEAF, 0).context(
-        "nested KVM on AMD x86_64 requires CPUID leaf 0x8000000a (SVM features)",
-    )?;
+    let leaf = find(SVM_LEAF, 0)
+        .context("nested KVM on AMD x86_64 requires CPUID leaf 0x8000000a (SVM features)")?;
     if leaf.eax < v3::SVM_REV {
         anyhow::bail!(
             "nested KVM on AMD x86_64 requires SVM revision {} (host reports {})",
@@ -754,6 +780,22 @@ fn supports(
             fixed.name
         );
     }
+
+    let wanted = u32::from(phys_bits.unwrap_or(v3::PHYS_BITS));
+    let host_bits = find(ADDRESS_LEAF, 0).map_or(0, |e| e.eax & 0xff);
+    if host_bits < wanted {
+        if run == RunKind::Recorded {
+            anyhow::bail!(
+                "this {name} nested_kvm run needs {wanted} physical address bits, and this CPU \
+                 has {host_bits}; replay it on a host that has them. Recording it again here with \
+                 --cpu host makes a different run"
+            );
+        }
+        anyhow::bail!(
+            "this CPU has {host_bits} physical address bits, fewer than the {wanted} the {name} \
+             nested_kvm model shows; run with --cpu host"
+        );
+    }
     Ok(())
 }
 
@@ -763,10 +805,10 @@ fn supports(
 fn baseline(
     host: &[kvm_cpuid_entry2],
     model: CpuModel,
-    nested_kvm: bool,
+    nested: Nested,
 ) -> Result<Vec<kvm_cpuid_entry2>> {
     let fixed = Fixed::of(model).context("the host CPU model has no baseline")?;
-    supports(host, model, RunKind::Recorded, nested_kvm)?;
+    supports(host, model, RunKind::Recorded, nested)?;
 
     // The host's vendor, which the fixed models keep.
     let find = |f: u32, i: u32| {
@@ -781,10 +823,12 @@ fn baseline(
     let leaf1_ecx = features.leaf1_ecx | (1 << 31);
     let mut ext1_ecx = features.ext1_ecx;
     let mut max_extended = v3::MAX_EXTENDED;
-    if nested_kvm {
+    let mut phys_bits = v3::PHYS_BITS;
+    if let Nested::Yes { phys_bits: wider } = nested {
         debug_assert!(amd, "supports() rejects Intel VMX for fixed models");
         ext1_ecx |= EXT1_ECX_SVM;
         max_extended = max_extended.max(SVM_LEAF);
+        phys_bits = wider.unwrap_or(phys_bits);
     }
 
     let entry =
@@ -839,9 +883,16 @@ fn baseline(
         entry(BRAND_LAST, 0, brand(8), brand(9), brand(10), brand(11)),
         entry(0x8000_0005, 0, 0, 0, v3::L1, v3::L1),
         entry(0x8000_0006, 0, 0, 0, v3::L2, v3::L3),
-        entry(0x8000_0008, 0, v3::ADDRESS_BITS, 0, 0, 0),
+        entry(
+            ADDRESS_LEAF,
+            0,
+            (v3::VIRT_BITS << 8) | u32::from(phys_bits),
+            0,
+            0,
+            0,
+        ),
     ];
-    if nested_kvm {
+    if nested.is_yes() {
         out.push(entry(
             SVM_LEAF,
             0,
@@ -871,7 +922,7 @@ pub fn address_bits(kvm: &Kvm) -> Result<u32> {
     let leaf = supported
         .as_slice()
         .iter()
-        .find(|e| e.function == 0x8000_0008)
+        .find(|e| e.function == ADDRESS_LEAF)
         .context("no CPUID leaf 0x80000008")?;
     Ok(leaf.eax & 0xff)
 }
@@ -956,7 +1007,7 @@ fn filter_host_cpuid(
             (0x8000_0007, _) => {
                 e.edx &= !(1 << 8); // invariant TSC
             }
-            (0x8000_0008, _) => {
+            (ADDRESS_LEAF, _) => {
                 // One core.
                 e.ecx &= !0xff;
             }
@@ -1043,7 +1094,17 @@ mod tests {
             leaf(1, 0, have.leaf1_ecx, have.leaf1_edx),
             leaf(7, have.leaf7_ebx, 0, 0),
             leaf(0x8000_0001, 0, have.ext1_ecx, have.ext1_edx),
+            address_leaf(48),
         ]
+    }
+
+    /// Leaf 0x80000008 of a CPU with 48 virtual address bits.
+    fn address_leaf(phys_bits: u32) -> kvm_cpuid_entry2 {
+        kvm_cpuid_entry2 {
+            function: ADDRESS_LEAF,
+            eax: (48 << 8) | phys_bits,
+            ..Default::default()
+        }
     }
 
     /// What a host with the whole baseline lacks: no bits at all.
@@ -1128,7 +1189,8 @@ mod tests {
         assert_eq!(v3::XSAVE_LEAF1_EAX, 1);
         assert_eq!(v3::MAX_BASIC, 0xd);
         assert_eq!(v3::MAX_EXTENDED, 0x8000_0008);
-        assert_eq!(v3::ADDRESS_BITS, 0x3027);
+        assert_eq!(v3::PHYS_BITS, 39);
+        assert_eq!(v3::VIRT_BITS, 48);
         assert_eq!(v3::SIGNATURE_AMD, 0x0083_0f10);
         assert_eq!(v3::SIGNATURE_INTEL, 0x0003_06c3);
         assert_eq!(v3::L1, 0x2008_0140);
@@ -1140,7 +1202,7 @@ mod tests {
 
         // The leaves the v3 model builds carry those values.
         const HYPERVISOR_BIT: u32 = 1 << 31;
-        let entries = baseline(&host(NOTHING), CpuModel::V3, false).unwrap();
+        let entries = baseline(&host(NOTHING), CpuModel::V3, Nested::No).unwrap();
         let leaf = |function: u32| {
             *entries
                 .iter()
@@ -1169,8 +1231,8 @@ mod tests {
         // 0x80000001's ECX by PREFETCHW alone, the brand string names the
         // model, and every other entry is the same.
         let host = host(NOTHING);
-        let v3 = baseline(&host, CpuModel::V3, false).unwrap();
-        let compat = baseline(&host, CpuModel::V3Compat, false).unwrap();
+        let v3 = baseline(&host, CpuModel::V3, Nested::No).unwrap();
+        let compat = baseline(&host, CpuModel::V3Compat, Nested::No).unwrap();
         assert_eq!(v3.len(), compat.len());
         for (a, b) in v3.iter().zip(&compat) {
             assert_eq!((a.function, a.index), (b.function, b.index));
@@ -1252,16 +1314,16 @@ mod tests {
         // host model are both fine on that host, and every model is fine
         // on a host with the whole baseline.
         let without_erms = host(ERMS_ONLY);
-        let refused = supports(&without_erms, CpuModel::V3, RunKind::New, false)
+        let refused = supports(&without_erms, CpuModel::V3, RunKind::New, Nested::No)
             .unwrap_err()
             .to_string();
         assert!(refused.contains("ERMS"), "{refused}");
         assert!(refused.contains("--cpu v3-compat"), "{refused}");
         assert!(refused.contains("--cpu host"), "{refused}");
-        supports(&without_erms, CpuModel::V3Compat, RunKind::New, false).unwrap();
-        supports(&without_erms, CpuModel::Host, RunKind::New, false).unwrap();
+        supports(&without_erms, CpuModel::V3Compat, RunKind::New, Nested::No).unwrap();
+        supports(&without_erms, CpuModel::Host, RunKind::New, Nested::No).unwrap();
         for model in [CpuModel::V3, CpuModel::V3Compat, CpuModel::Host] {
-            supports(&host(NOTHING), model, RunKind::New, false).unwrap();
+            supports(&host(NOTHING), model, RunKind::New, Nested::No).unwrap();
         }
     }
 
@@ -1270,7 +1332,7 @@ mod tests {
         // A Haswell host shows no PREFETCHW. Asking for v3 there refuses,
         // names PREFETCHW, and points at v3-compat, which records there.
         let haswell = host(PREFETCHW_ONLY);
-        let refused = supports(&haswell, CpuModel::V3, RunKind::New, false)
+        let refused = supports(&haswell, CpuModel::V3, RunKind::New, Nested::No)
             .unwrap_err()
             .to_string();
         assert_eq!(
@@ -1279,8 +1341,8 @@ mod tests {
              shows the guest; run with --cpu v3-compat, the same model without ERMS and \
              PREFETCHW, or --cpu host"
         );
-        supports(&haswell, CpuModel::V3Compat, RunKind::New, false).unwrap();
-        supports(&haswell, CpuModel::V3Compat, RunKind::Recorded, false).unwrap();
+        supports(&haswell, CpuModel::V3Compat, RunKind::New, Nested::No).unwrap();
+        supports(&haswell, CpuModel::V3Compat, RunKind::Recorded, Nested::No).unwrap();
     }
 
     #[test]
@@ -1291,10 +1353,10 @@ mod tests {
             &host(Features::COMPAT_HIDDEN),
             CpuModel::V3,
             RunKind::New,
-            false,
+            Nested::No,
         )
-            .unwrap_err()
-            .to_string();
+        .unwrap_err()
+        .to_string();
         assert_eq!(
             refused,
             "this CPU lacks ERMS (leaf 7 EBX bit 9) and PREFETCHW (leaf 0x80000001 ECX bit 8), \
@@ -1308,7 +1370,7 @@ mod tests {
         // A recorded v3 run's machine built on a host that lacks only
         // PREFETCHW, and on one that lacks ERMS too: the refusal names the
         // bits that host lacks, and says to replay on a host with them.
-        let refused = baseline(&host(PREFETCHW_ONLY), CpuModel::V3, false)
+        let refused = baseline(&host(PREFETCHW_ONLY), CpuModel::V3, Nested::No)
             .unwrap_err()
             .to_string();
         assert_eq!(
@@ -1317,7 +1379,7 @@ mod tests {
              CPU lacks; replay it on a host with PREFETCHW. Recording it again here with \
              --cpu v3-compat or --cpu host makes a different run"
         );
-        let refused = baseline(&host(Features::COMPAT_HIDDEN), CpuModel::V3, false)
+        let refused = baseline(&host(Features::COMPAT_HIDDEN), CpuModel::V3, Nested::No)
             .unwrap_err()
             .to_string();
         assert_eq!(
@@ -1335,7 +1397,7 @@ mod tests {
         // ERMS: the refusal names the run's model and the missing ERMS,
         // says to replay where ERMS is, and offers recording again here
         // only as a different run, never as a --cpu to run with.
-        let refused = baseline(&host(ERMS_ONLY), CpuModel::V3, false)
+        let refused = baseline(&host(ERMS_ONLY), CpuModel::V3, Nested::No)
             .unwrap_err()
             .to_string();
         assert_eq!(
@@ -1357,7 +1419,9 @@ mod tests {
             ..NOTHING
         };
         for (model, name) in [(CpuModel::V3, "v3"), (CpuModel::V3Compat, "v3-compat")] {
-            let refused = baseline(&host(lacking), model, false).unwrap_err().to_string();
+            let refused = baseline(&host(lacking), model, Nested::No)
+                .unwrap_err()
+                .to_string();
             assert_eq!(
                 refused,
                 format!(
@@ -1369,17 +1433,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn nested_kvm_amd_svm_cpuid_filters_features_and_preserves_non_nested() {
+    /// What KVM supports on an AMD host with nested virtualization: the SVM
+    /// bit in leaf 0x80000001 ECX, and a realistic upstream Linux KVM leaf
+    /// 0x8000000a (eax=1, ebx=8 ASIDs, edx=0x1001947b: NPT|LBRV|NRIPS|
+    /// TSCRATEMSR|VMCBCLEAN|FLUSHBYASID|PAUSEFILTER|PFTHRESHOLD|
+    /// V_VMSAVE_VMLOAD|VGIF, notably without DECODEASSISTS).
+    fn svm_host() -> Vec<kvm_cpuid_entry2> {
         let mut raw = host(NOTHING);
-        // Set SVM bit in leaf 0x80000001 ECX and provide a realistic upstream
-        // Linux KVM leaf 0x8000000a (eax=1, ebx=8 ASIDs, edx=0x1001947b:
-        // NPT|LBRV|NRIPS|TSCRATEMSR|VMCBCLEAN|FLUSHBYASID|PAUSEFILTER|
-        // PFTHRESHOLD|V_VMSAVE_VMLOAD|VGIF, notably without DECODEASSISTS).
-        raw.iter_mut()
-            .find(|e| e.function == EXT1)
-            .unwrap()
-            .ecx |= EXT1_ECX_SVM;
+        raw.iter_mut().find(|e| e.function == EXT1).unwrap().ecx |= EXT1_ECX_SVM;
         raw.push(kvm_cpuid_entry2 {
             function: SVM_LEAF,
             eax: 1,
@@ -1387,6 +1448,51 @@ mod tests {
             edx: 0x1001_947b,
             ..Default::default()
         });
+        raw
+    }
+
+    #[test]
+    fn nested_kvm_shows_the_address_bits_its_run_was_recorded_with() {
+        let phys_bits = |entries: &[kvm_cpuid_entry2]| {
+            let leaf = entries.iter().find(|e| e.function == ADDRESS_LEAF);
+            leaf.unwrap().eax & 0xff
+        };
+        let recorded_narrow = Nested::Yes { phys_bits: None };
+        let nested = filter_host_cpuid(&svm_host(), true).unwrap();
+
+        for model in [CpuModel::V3, CpuModel::V3Compat] {
+            let plain = baseline(&host(NOTHING), model, Nested::No).unwrap();
+            assert_eq!(phys_bits(&plain), 39);
+            assert_eq!(
+                phys_bits(&baseline(&nested, model, recorded_narrow).unwrap()),
+                39
+            );
+            assert_eq!(
+                phys_bits(&baseline(&nested, model, Nested::NEW).unwrap()),
+                43
+            );
+        }
+
+        // A host with fewer bits than the run shows is refused, for a new
+        // run and a recorded one, and still replays a narrow recording.
+        let mut few_bits = nested.clone();
+        few_bits.retain(|e| e.function != ADDRESS_LEAF);
+        few_bits.push(address_leaf(42));
+        let new = supports(&few_bits, CpuModel::V3, RunKind::New, Nested::NEW)
+            .unwrap_err()
+            .to_string();
+        assert!(new.contains("42 physical address bits"), "{new}");
+        assert!(new.contains("run with --cpu host"), "{new}");
+        let recorded = baseline(&few_bits, CpuModel::V3, Nested::NEW)
+            .unwrap_err()
+            .to_string();
+        assert!(recorded.contains("replay it on a host"), "{recorded}");
+        baseline(&few_bits, CpuModel::V3, recorded_narrow).unwrap();
+    }
+
+    #[test]
+    fn nested_kvm_amd_svm_cpuid_filters_features_and_preserves_non_nested() {
+        let raw = svm_host();
 
         // Non-nested still masks SVM out completely.
         let plain = filter_host_cpuid(&raw, false).unwrap();
@@ -1403,8 +1509,11 @@ mod tests {
 
         // Nested v3 baseline succeeds on realistic KVM (ebx=8, no DECODEASSISTS)
         // and pins leaf 0x8000000a identically across AMD generations.
-        let nested_v3 = baseline(&nested_host, CpuModel::V3, true).unwrap();
-        let v3_max_ext = nested_v3.iter().find(|e| e.function == 0x8000_0000).unwrap();
+        let nested_v3 = baseline(&nested_host, CpuModel::V3, Nested::NEW).unwrap();
+        let v3_max_ext = nested_v3
+            .iter()
+            .find(|e| e.function == 0x8000_0000)
+            .unwrap();
         assert_eq!(v3_max_ext.eax, SVM_LEAF);
         let v3_ext1 = nested_v3.iter().find(|e| e.function == EXT1).unwrap();
         assert_ne!(v3_ext1.ecx & EXT1_ECX_SVM, 0);
@@ -1424,7 +1533,7 @@ mod tests {
         newer_leaf.eax = 2;
         newer_leaf.ebx = SVM_MAX_ASIDS;
         newer_leaf.edx |= 1 << 25; // VNMI
-        let newer_v3 = baseline(&newer_host, CpuModel::V3, true).unwrap();
+        let newer_v3 = baseline(&newer_host, CpuModel::V3, Nested::NEW).unwrap();
         let newer_v3_svm = newer_v3.iter().find(|e| e.function == SVM_LEAF).unwrap();
         assert_eq!(newer_v3_svm, v3_svm);
 
@@ -1435,12 +1544,12 @@ mod tests {
             .find(|e| e.function == SVM_LEAF)
             .unwrap()
             .edx &= !(1 << 6); // drop FLUSHBYASID
-        let err = supports(&missing_feat, CpuModel::V3, RunKind::New, true)
+        let err = supports(&missing_feat, CpuModel::V3, RunKind::New, Nested::NEW)
             .unwrap_err()
             .to_string();
         assert!(err.contains("0x8000000a EDX bits 0x40"), "{err}");
         assert!(err.contains("--cpu host"), "{err}");
-        let rec_err = baseline(&missing_feat, CpuModel::V3, true)
+        let rec_err = baseline(&missing_feat, CpuModel::V3, Nested::NEW)
             .unwrap_err()
             .to_string();
         assert!(rec_err.contains("0x8000000a EDX bits 0x40"), "{rec_err}");
@@ -1452,7 +1561,7 @@ mod tests {
             .find(|e| e.function == SVM_LEAF)
             .unwrap()
             .ebx = 4;
-        let asid_err = baseline(&few_asids, CpuModel::V3, true)
+        let asid_err = baseline(&few_asids, CpuModel::V3, Nested::NEW)
             .unwrap_err()
             .to_string();
         assert!(asid_err.contains("SVM ASIDs"), "{asid_err}");
@@ -1472,11 +1581,7 @@ mod tests {
 
         // With VMX on host, nested_kvm keeps VMX for --cpu host, and fails closed
         // for fixed v3/v3-compat models until VMX capability MSRs are pinned.
-        intel
-            .iter_mut()
-            .find(|e| e.function == 1)
-            .unwrap()
-            .ecx |= LEAF1_ECX_VMX;
+        intel.iter_mut().find(|e| e.function == 1).unwrap().ecx |= LEAF1_ECX_VMX;
         let plain = filter_host_cpuid(&intel, false).unwrap();
         assert_eq!(
             plain.iter().find(|e| e.function == 1).unwrap().ecx & LEAF1_ECX_VMX,
@@ -1488,12 +1593,12 @@ mod tests {
             0
         );
         for model in [CpuModel::V3, CpuModel::V3Compat] {
-            let err = supports(&nested_host, model, RunKind::New, true)
+            let err = supports(&nested_host, model, RunKind::New, Nested::NEW)
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("--cpu host"), "{err}");
             assert!(err.contains("VMX capability MSRs"), "{err}");
-            assert!(baseline(&nested_host, model, true).is_err());
+            assert!(baseline(&nested_host, model, Nested::NEW).is_err());
         }
     }
 }

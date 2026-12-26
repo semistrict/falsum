@@ -361,6 +361,11 @@ pub struct ClusterNodeManifest {
     /// recordings.
     #[serde(default, skip_serializing_if = "is_false")]
     pub x86_nested_kvm: bool,
+    /// The physical address bits a fixed CPU model shows an `x86_nested_kvm`
+    /// node. None with the host's CPU, which shows its own, and for nodes
+    /// recorded when they saw as few as any other node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x86_nested_phys_bits: Option<u8>,
     /// Whether the node has a coverage region (`/dev/falsim-cov`). False for
     /// nodes recorded before it existed.
     #[serde(default)]
